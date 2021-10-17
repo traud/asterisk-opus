@@ -42,7 +42,8 @@ format_ogg_opus_open_source: DEFS+=-DAST_MODULE=\"format_ogg_opus_open_source\" 
 	-DAST_MODULE_SELF_SYM=__internal_format_ogg_opus_open_source_self
 format_ogg_opus_open_source: formats/format_ogg_opus_open_source.so
 
-format_vp8: DEFS+=-DAST_MODULE=\"format_vp8\" -DAST_MODULE_SELF_SYM=__internal_format_vp8_self
+format_vp8: DEFS+=-DAST_MODULE=\"format_vp8\" \
+	-DAST_MODULE_SELF_SYM=__internal_format_vp8_self
 format_vp8: formats/format_vp8.so
 
 res_format_attr_opus: DEFS+=-DAST_MODULE=\"res_format_attr_opus\" \
