@@ -61,7 +61,7 @@ struct ogg_opus_desc {
 	OggOpusComments *comments;
 #endif
 
-	int writing;
+	size_t writing;
 	off_t writing_pcm_pos;
 };
 
