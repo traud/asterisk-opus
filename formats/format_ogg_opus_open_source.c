@@ -18,6 +18,7 @@
 
 /*** MODULEINFO
 	<depend>opusfile</depend>
+	<use type="external">opusenc</use>
 	<conflict>format_ogg_opus</conflict>
 	<defaultenabled>yes</defaultenabled>
  ***/
