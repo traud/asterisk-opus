@@ -117,7 +117,7 @@ static int fwrite_wrapper(void *user_data, const unsigned char *ptr, opus_int32 
 {
 	FILE *stream = user_data;
 
-	return fwrite(ptr, 1, len, stream) != (size_t)len;
+	return fwrite(ptr, 1, len, stream) != (size_t) len;
 }
 
 static int fclose_wrapper(void *user_data)
@@ -145,10 +145,11 @@ static int ogg_opus_rewrite(struct ast_filestream *fs, const char *comment)
 
 	rate = ast_format_get_sample_rate(fs->fmt->format);
 	channels = ast_format_get_channel_count(fs->fmt->format);
-	if (channels < 3)
+	if (channels < 3) {
 		family = 0;
-	else
+	} else {
 		family = 1;
+	}
 
 	desc->enc = ope_encoder_create_callbacks(&enc_callbacks, fs->f, desc->comments, rate, channels, family, &err);
 
@@ -174,11 +175,11 @@ static int ogg_opus_write(struct ast_filestream *fs, struct ast_frame *f)
 		return -1;
 	}
 
-	if (!f->datalen)
+	if (!f->datalen) {
 		return -1;
+	}
 
 	err = ope_encoder_write(desc->enc, f->data.ptr, f->samples);
-
 	if (err) {
 		ast_log(AST_LOG_ERROR, "Error encoding OGG/Opus frame: %s\n", ope_strerror(err));
 		return -1;
@@ -207,8 +208,9 @@ static int ogg_opus_seek(struct ast_filestream *fs, off_t sample_offset, int whe
 	off_t relative_pcm_pos;
 	struct ogg_opus_desc *desc = fs->_private;
 
-	if (desc->writing)
+	if (desc->writing) {
 		return -1;
+	}
 
 	switch (whence) {
 	case SEEK_SET:
@@ -247,8 +249,9 @@ static off_t ogg_opus_tell(struct ast_filestream *fs)
 	struct ogg_opus_desc *desc = fs->_private;
 	off_t pos;
 
-	if (desc->writing)
+	if (desc->writing) {
 		return desc->writing_pcm_pos / CODEC_OPUS_DEFAULT_SAMPLE_RATE * DEFAULT_SAMPLE_RATE;
+	}
 
 	pos = (off_t) op_pcm_tell(desc->of);
 	if (pos < 0) {
@@ -334,8 +337,9 @@ static int parse_config(int reload)
 	struct ast_variable *var;
 	int i, res = 0;
 
-	if (cfg == CONFIG_STATUS_FILEMISSING || cfg == CONFIG_STATUS_FILEUNCHANGED || cfg == CONFIG_STATUS_FILEINVALID)
+	if (cfg == CONFIG_STATUS_FILEMISSING || cfg == CONFIG_STATUS_FILEUNCHANGED || cfg == CONFIG_STATUS_FILEINVALID) {
 		return res;
+	}
 
 	for (var = ast_variable_browse(cfg, "opus"); var; var = var->next) {
 		if (!strcasecmp(var->name, "complexity")) {
@@ -368,20 +372,24 @@ static int parse_config(int reload)
 
 static int load_module(void)
 {
-	if (parse_config(0))
+	if (parse_config(0)) {
 		return AST_MODULE_LOAD_DECLINE;
+	}
 
 	opus_f.format = ast_format_slin48;
 	if (ast_format_def_register(&opus_f)) {
 		return AST_MODULE_LOAD_FAILURE;
 	}
+
 	return AST_MODULE_LOAD_SUCCESS;
 }
 
 static int reload_module(void)
 {
-	if (parse_config(1))
+	if (parse_config(1)) {
 		return AST_MODULE_LOAD_DECLINE;
+	}
+
 	return AST_MODULE_LOAD_SUCCESS;
 }
 
