@@ -144,7 +144,11 @@ static int ogg_opus_rewrite(struct ast_filestream *fs, const char *comment)
 		ope_comments_add(desc->comments, "COMMENT", comment);
 
 	rate = ast_format_get_sample_rate(fs->fmt->format);
+#if defined(ASTERISK_VERSION_NUM) && (ASTERISK_VERSION_NUM < 150000)
+	channels = 1;
+#else
 	channels = ast_format_get_channel_count(fs->fmt->format);
+#endif
 	if (channels < 3) {
 		family = 0;
 	} else {
