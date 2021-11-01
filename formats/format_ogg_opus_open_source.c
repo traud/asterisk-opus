@@ -31,17 +31,26 @@ ASTERISK_REGISTER_FILE()
 ASTERISK_FILE_VERSION(__FILE__, "$Revision: $")
 #endif
 
+#include <fcntl.h>                  /* for SEEK_CUR, SEEK_END, SEEK_SET */
+
+#include "asterisk/format_cache.h"  /* for ast_format_slin48 */
+#include "asterisk/frame.h"         /* for ast_frame, AST_FRIENDLY_OFFSET */
+#include "asterisk/logger.h"        /* for ast_log, LOG_ERROR, AST_LOG_ERROR */
+#include "asterisk/mod_format.h"    /* for ast_filestream, ast_format_def */
+#include "asterisk/module.h"
+#if defined(HAVE_OPUSENC)
+#include "asterisk/config.h"        /* for ast_variable, ast_config_destroy */
+#include "asterisk/format.h"        /* for ast_format_get_... */
+#include "asterisk/utils.h"         /* for ast_flags */
+#endif
+
 #include <opus/opus.h>
 #include <opus/opusfile.h>
 #if defined(HAVE_OPUSENC)
 #include <opus/opusenc.h>
 #endif
-#include "asterisk/config.h"
+
 #include "asterisk/opus.h"
-#include "asterisk/mod_format.h"
-#include "asterisk/utils.h"
-#include "asterisk/module.h"
-#include "asterisk/format_cache.h"
 
 /* 120ms of 48KHz audio */
 #define SAMPLES_MAX 5760
