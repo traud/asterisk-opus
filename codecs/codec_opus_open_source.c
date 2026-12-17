@@ -98,15 +98,17 @@ struct opus_coder_pvt {
 };
 
 struct opus_attr {
-	unsigned int maxbitrate;
-	unsigned int maxplayrate;
-	unsigned int unused; /* was minptime */
-	unsigned int stereo;
-	unsigned int cbr;
-	unsigned int fec;
-	unsigned int dtx;
-	unsigned int spropmaxcapturerate; /* FIXME: not utilised, yet */
-	unsigned int spropstereo; /* FIXME: currently, we are just mono */
+	int maxbitrate;
+	int maxplayrate;
+	int ptime;
+	int stereo;
+	int cbr;
+	int fec;
+	int dtx;
+	int spropmaxcapturerate; /* FIXME: not utilised, yet */
+	int spropstereo; /* FIXME: currently, we are just mono */
+	int maxptime;
+	void *data;
 };
 
 /* Helper methods */
@@ -115,11 +117,13 @@ static int opus_encoder_construct(struct ast_trans_pvt *pvt, int sampling_rate)
 	struct opus_coder_pvt *opvt = pvt->pvt;
 	struct opus_attr *attr = pvt->explicit_dst ? ast_format_get_attribute_data(pvt->explicit_dst) : NULL;
 	const opus_int32 bitrate = attr ? attr->maxbitrate  : CODEC_OPUS_DEFAULT_BITRATE;
-	const int maxplayrate    = attr ? attr->maxplayrate : CODEC_OPUS_DEFAULT_MAX_PLAYBACK_RATE;
-	const int channels       = attr ? attr->stereo + 1  : CODEC_OPUS_DEFAULT_STEREO + 1;
-	const opus_int32 vbr     = attr ? !(attr->cbr)      : !CODEC_OPUS_DEFAULT_CBR;
-	const opus_int32 fec     = attr ? attr->fec         : CODEC_OPUS_DEFAULT_FEC;
-	const opus_int32 dtx     = attr ? attr->dtx         : CODEC_OPUS_DEFAULT_DTX;
+	const int maxplayrate    = (attr && attr->maxplayrate > 0) ? attr->maxplayrate : CODEC_OPUS_DEFAULT_MAX_PLAYBACK_RATE;
+	/* Asterisk slin frames are always single-channel (mono). Creating a 2-channel
+	 * encoder when remote SDP offers stereo=1 reads past opvt->buf and halves pitch/speed. */
+	const int channels       = 1;
+	const opus_int32 vbr     = (attr && attr->cbr > 0) ? 0 : (CODEC_OPUS_DEFAULT_CBR > 0 ? 0 : 1);
+	const opus_int32 fec     = (attr && attr->fec > 0) ? 1 : (CODEC_OPUS_DEFAULT_FEC > 0 ? 1 : 0);
+	const opus_int32 dtx     = (attr && attr->dtx > 0) ? 1 : (CODEC_OPUS_DEFAULT_DTX > 0 ? 1 : 0);
 	const int application    = OPUS_APPLICATION_VOIP;
 	int status = 0;
 
@@ -140,7 +144,7 @@ static int opus_encoder_construct(struct ast_trans_pvt *pvt, int sampling_rate)
 		status = opus_encoder_ctl(opvt->opus, OPUS_SET_MAX_BANDWIDTH(OPUS_BANDWIDTH_SUPERWIDEBAND));
 	} /* else we use the default: OPUS_BANDWIDTH_FULLBAND */
 
-	if (0 < bitrate && bitrate != 510000) {
+	if (bitrate >= 500 && bitrate <= 512000 && bitrate != 510000) {
 		status = opus_encoder_ctl(opvt->opus, OPUS_SET_BITRATE(bitrate));
 	} /* else we use the default: OPUS_AUTO */
 	status = opus_encoder_ctl(opvt->opus, OPUS_SET_VBR(vbr));
@@ -205,9 +209,16 @@ static int lintoopus_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 {
 	struct opus_coder_pvt *opvt = pvt->pvt;
 
-	/* XXX We should look at how old the rest of our stream is, and if it
-	   is too old, then we should overwrite it entirely, otherwise we can
-	   get artifacts of earlier talk that do not belong */
+	if (!f->data.ptr || f->datalen <= 0 || f->samples <= 0) {
+		return 0;
+	}
+	if (pvt->samples < 0 || pvt->samples + f->samples > BUFFER_SAMPLES ||
+		f->datalen > (int) ((BUFFER_SAMPLES - pvt->samples) * sizeof(int16_t))) {
+		ast_log(LOG_WARNING, "Opus encoder input buffer full (%d + %d > %d), dropping frame\n",
+			pvt->samples, f->samples, BUFFER_SAMPLES);
+		return 0;
+	}
+
 	memcpy(opvt->buf + pvt->samples, f->data.ptr, f->datalen);
 	pvt->samples += f->samples;
 
@@ -272,10 +283,13 @@ static int opustolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 		return 0; /* we cannot start without data */
 	} else if (!opvt->inited) { /* 0 < f->datalen */
 		status = opus_decoder_construct(pvt, f);
-		opvt->inited = 1;
 		if (status) {
 			return status;
 		}
+		opvt->inited = 1;
+	}
+	if (!opvt->opus) {
+		return -1;
 	}
 
 	/*
@@ -286,7 +300,7 @@ static int opustolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 		struct opus_attr *attr = ast_format_get_attribute_data(f->subclass.format);
 
 		if (attr) {
-			opvt->decode_fec_incoming = attr->fec;
+			opvt->decode_fec_incoming = (attr->fec > 0) ? 1 : 0;
 		}
 	}
 	decode_fec = opvt->decode_fec_incoming;
@@ -323,48 +337,56 @@ static int opustolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 	 * <https://www.google.de/search?q=site:lists.xiph.org+opus>.
 	 */
 
+	/* Helper: safe last-packet duration for PLC/FEC, never 0 or > remaining buffer */
+	const int max_out_samples = pvt->t->buffer_samples;
+	#define SAFE_LAST_DURATION(opvt_p, pvt_p, out_var) do { \
+		int _rem = max_out_samples - (pvt_p)->samples; \
+		int _def = (opvt_p)->sampling_rate / 50; \
+		(out_var) = 0; \
+		if (opus_decoder_ctl((opvt_p)->opus, OPUS_GET_LAST_PACKET_DURATION(&(out_var))) != OPUS_OK || (out_var) <= 0) { \
+			(out_var) = _def; \
+		} \
+		if ((out_var) > _rem) { \
+			(out_var) = _rem; \
+		} \
+	} while (0)
+
 	/* Case 1 and 2 */
 	if (f->datalen == 0 && opvt->previous_lost) {
-		/*
-		 * If this frame and the previous frame got lost, we do not have any
-		 * data for FEC. Therefore, we go for PLC on the previous frame. However,
-		 * the next frame could include FEC for the currently lost frame.
-		 * Therefore, we "wait" for the next frame to fix the current frame.
-		 */
 		decode_fec = 0; /* = do PLC */
-		opus_decoder_ctl(opvt->opus, OPUS_GET_LAST_PACKET_DURATION(&frame_size));
+		SAFE_LAST_DURATION(opvt, pvt, frame_size);
+		if (frame_size <= 0) {
+			opvt->previous_lost = 1;
+			return 0;
+		}
 		dst = pvt->outbuf.i16 + (pvt->samples * opvt->channels);
 		len = 0;
 		src = NULL;
 		status = opus_decode(opvt->opus, src, len, dst, frame_size, decode_fec);
 		if (status < 0) {
-			ast_log(LOG_ERROR, "%s\n", opus_strerror(status));
+			ast_debug(1, "Opus PLC decode error: %s\n", opus_strerror(status));
 		} else {
 			pvt->samples += status;
 			pvt->datalen += status * opvt->channels * sizeof(int16_t);
 		}
-		/*
-		 * Save the state of the current frame, whether it is lost = "wait".
-		 * That way, we are able to decide whether to do FEC next time.
-		 */
 		opvt->previous_lost = (f->datalen == 0 || status < 0);
 		return 0;
 	}
 
 	/* Case 3 */
 	if (f->datalen == 0 && !decode_fec) { /* !opvt->previous_lost */
-		/*
-		 * The sender stated in SDP: "I am not going to provide FEC". Therefore,
-		 * we do not wait for the next frame and do PLC right away.
-		 */
 		decode_fec = 0;
-		opus_decoder_ctl(opvt->opus, OPUS_GET_LAST_PACKET_DURATION(&frame_size));
+		SAFE_LAST_DURATION(opvt, pvt, frame_size);
+		if (frame_size <= 0) {
+			opvt->previous_lost = 1;
+			return 0;
+		}
 		dst = pvt->outbuf.i16 + (pvt->samples * opvt->channels);
 		len = f->datalen;
 		src = NULL;
 		status = opus_decode(opvt->opus, src, len, dst, frame_size, decode_fec);
 		if (status < 0) {
-			ast_log(LOG_ERROR, "%s\n", opus_strerror(status));
+			ast_debug(1, "Opus PLC decode error: %s\n", opus_strerror(status));
 		} else {
 			pvt->samples += status;
 			pvt->datalen += status * opvt->channels * sizeof(int16_t);
@@ -375,113 +397,114 @@ static int opustolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 
 	/* Case 4 */
 	if (f->datalen == 0) { /* decode_fec && !opvt->previous_lost */
-		/*
-		 * The previous frame was of no issue. Therefore, we do not have to
-		 * reconstruct it. We do not have any data in the current frame but the
-		 * sender might give us FEC with the next frame. We cannot do anything
-		 * but wait for the next frame. Till Asterisk 13.7, this creates the
-		 * warning "opustolin48 did not update samples 0". Please, ignore this
-		 * warning or apply the patch included in the GitHub repository.
-		 */
-		status = 0; /* no samples to add currently */
-		if (status < 0) {
-			ast_log(LOG_ERROR, "%s\n", opus_strerror(status));
-		} else {
-			pvt->samples += status;
-			pvt->datalen += status * opvt->channels * sizeof(int16_t);
-		}
-		opvt->previous_lost = (f->datalen == 0 || status < 0);
+		opvt->previous_lost = 1;
 		return 0;
 	}
 
 	/* Case 5 and 6 */
 	if (!opvt->previous_lost) { /* 0 < f->datalen */
-		/*
-		 * The perfect case - the previous frame was not lost and we have data
-		 * in the current frame. Therefore, neither FEC nor PLC are required.
-		 */
+		int remaining = max_out_samples - pvt->samples;
 		decode_fec = 0;
 		frame_size = BUFFER_SAMPLES / opvt->multiplier; /* parse everything */
+		if (frame_size > remaining) {
+			frame_size = remaining;
+		}
+		if (frame_size <= 0) {
+			return 0;
+		}
 		dst = pvt->outbuf.i16 + (pvt->samples * opvt->channels);
 		len = f->datalen;
 		src = f->data.ptr;
 		status = opus_decode(opvt->opus, src, len, dst, frame_size, decode_fec);
 		if (status < 0) {
-			ast_log(LOG_ERROR, "%s\n", opus_strerror(status));
+			/* Corrupted/non-Opus packet (e.g. DTX/CNG): conceal with PLC instead of dropping to silence */
+			ast_debug(1, "Opus decode failed (%s), falling back to PLC\n", opus_strerror(status));
+			SAFE_LAST_DURATION(opvt, pvt, frame_size);
+			if (frame_size > 0) {
+				status = opus_decode(opvt->opus, NULL, 0, dst, frame_size, 0);
+				if (status > 0) {
+					pvt->samples += status;
+					pvt->datalen += status * opvt->channels * sizeof(int16_t);
+				}
+			}
+			opvt->previous_lost = 1;
 		} else {
 			pvt->samples += status;
 			pvt->datalen += status * opvt->channels * sizeof(int16_t);
+			opvt->previous_lost = 0;
 		}
-		opvt->previous_lost = (f->datalen == 0 || status < 0);
 		return 0;
 	}
 
 	/* Case 7 */
 	if (!decode_fec) { /* 0 < f->datalen && opvt->previous_lost */
-		/*
-		 * The previous frame got lost and the sender stated in SDP: "I am not
-		 * going to provide FEC". Therefore, we do PLC. Furthermore, we try to
-		 * decode the current frame because we have data. This creates jitter
-		 * because we create double the amount of frames as normal, see
-		 * <https://issues.asterisk.org/jira/browse/ASTERISK-25483>. If this is
-		 * an issue for your use-case, please, file and issue report on
-		 * <https://github.com/traud/asterisk-opus/issues>.
-		 */
+		int remaining;
 		decode_fec = 0;
-		opus_decoder_ctl(opvt->opus, OPUS_GET_LAST_PACKET_DURATION(&frame_size));
+		SAFE_LAST_DURATION(opvt, pvt, frame_size);
+		if (frame_size > 0) {
+			dst = pvt->outbuf.i16 + (pvt->samples * opvt->channels);
+			status = opus_decode(opvt->opus, NULL, 0, dst, frame_size, 0);
+			if (status > 0) {
+				pvt->samples += status;
+				pvt->datalen += status * opvt->channels * sizeof(int16_t);
+			}
+		}
+		remaining = max_out_samples - pvt->samples;
+		frame_size = BUFFER_SAMPLES / opvt->multiplier;
+		if (frame_size > remaining) {
+			frame_size = remaining;
+		}
+		if (frame_size <= 0) {
+			opvt->previous_lost = 0;
+			return 0;
+		}
 		dst = pvt->outbuf.i16 + (pvt->samples * opvt->channels);
-		len = 0;
-		src = NULL;
-		status = opus_decode(opvt->opus, src, len, dst, frame_size, decode_fec);
+		status = opus_decode(opvt->opus, f->data.ptr, f->datalen, dst, frame_size, 0);
 		if (status < 0) {
-			ast_log(LOG_ERROR, "%s\n", opus_strerror(status));
+			ast_debug(1, "Opus decode error after PLC: %s\n", opus_strerror(status));
 		} else {
 			pvt->samples += status;
 			pvt->datalen += status * opvt->channels * sizeof(int16_t);
 		}
-		decode_fec = 0;
-		frame_size = BUFFER_SAMPLES / opvt->multiplier; /* parse everything */
-		dst = pvt->outbuf.i16 + (pvt->samples * opvt->channels); /* append after PLC data */
-		len = f->datalen;
-		src = f->data.ptr;
-		status = opus_decode(opvt->opus, src, len, dst, frame_size, decode_fec);
-		if (status < 0) {
-			ast_log(LOG_ERROR, "%s\n", opus_strerror(status));
-		} else {
-			pvt->samples += status;
-			pvt->datalen += status * opvt->channels * sizeof(int16_t);
-		}
-		opvt->previous_lost = (f->datalen == 0 || status < 0);
+		opvt->previous_lost = (status < 0);
 		return 0;
 	}
 
 	/* Case 8; Last Case */
 	{ /* 0 < f->datalen && opvt->previous_lost && decode_fec */
-		decode_fec = 1;
-		opus_decoder_ctl(opvt->opus, OPUS_GET_LAST_PACKET_DURATION(&frame_size));
+		int remaining;
+		SAFE_LAST_DURATION(opvt, pvt, frame_size);
+		if (frame_size > 0) {
+			dst = pvt->outbuf.i16 + (pvt->samples * opvt->channels);
+			status = opus_decode(opvt->opus, f->data.ptr, f->datalen, dst, frame_size, 1);
+			if (status < 0) {
+				/* Packet had no valid FEC; fall back to PLC */
+				status = opus_decode(opvt->opus, NULL, 0, dst, frame_size, 0);
+			}
+			if (status > 0) {
+				pvt->samples += status;
+				pvt->datalen += status * opvt->channels * sizeof(int16_t);
+			}
+		}
+		remaining = max_out_samples - pvt->samples;
+		frame_size = BUFFER_SAMPLES / opvt->multiplier;
+		if (frame_size > remaining) {
+			frame_size = remaining;
+		}
+		if (frame_size <= 0) {
+			opvt->previous_lost = 0;
+			return 0;
+		}
 		dst = pvt->outbuf.i16 + (pvt->samples * opvt->channels);
-		len = f->datalen;
-		src = f->data.ptr;
-		status = opus_decode(opvt->opus, src, len, dst, frame_size, decode_fec);
+		status = opus_decode(opvt->opus, f->data.ptr, f->datalen, dst, frame_size, 0);
 		if (status < 0) {
-			ast_log(LOG_ERROR, "%s\n", opus_strerror(status));
+			ast_debug(1, "Opus decode error after FEC: %s\n", opus_strerror(status));
 		} else {
 			pvt->samples += status;
 			pvt->datalen += status * opvt->channels * sizeof(int16_t);
 		}
-		decode_fec = 0;
-		frame_size = BUFFER_SAMPLES / opvt->multiplier; /* parse everything */
-		dst = pvt->outbuf.i16 + (pvt->samples * opvt->channels); /* append after FEC data */
-		len = f->datalen;
-		src = f->data.ptr;
-		status = opus_decode(opvt->opus, src, len, dst, frame_size, decode_fec);
-		if (status < 0) {
-			ast_log(LOG_ERROR, "%s\n", opus_strerror(status));
-		} else {
-			pvt->samples += status;
-			pvt->datalen += status * opvt->channels * sizeof(int16_t);
-		}
-		opvt->previous_lost = (f->datalen == 0 || status < 0);
+		opvt->previous_lost = (status < 0);
+		#undef SAFE_LAST_DURATION
 		return 0;
 	}
 }
@@ -788,9 +811,15 @@ static struct ast_cli_entry cli[] = {
 
 static int opus_samples(struct ast_frame *frame)
 {
-	opus_int32 sampling_rate = 48000; /* FIXME */
+	opus_int32 sampling_rate = 48000;
+	int samples;
 
-	return opus_packet_get_nb_samples(frame->data.ptr, frame->datalen, sampling_rate);
+	if (!frame || !frame->data.ptr || frame->datalen <= 0) {
+		return 0;
+	}
+
+	samples = opus_packet_get_nb_samples(frame->data.ptr, frame->datalen, sampling_rate);
+	return samples > 0 ? samples : 0;
 }
 
 static int reload(void)
