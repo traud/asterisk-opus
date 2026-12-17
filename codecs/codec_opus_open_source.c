@@ -118,8 +118,9 @@ static int opus_encoder_construct(struct ast_trans_pvt *pvt, int sampling_rate)
 	struct opus_attr *attr = pvt->explicit_dst ? ast_format_get_attribute_data(pvt->explicit_dst) : NULL;
 	const opus_int32 bitrate = attr ? attr->maxbitrate  : CODEC_OPUS_DEFAULT_BITRATE;
 	const int maxplayrate    = (attr && attr->maxplayrate > 0) ? attr->maxplayrate : CODEC_OPUS_DEFAULT_MAX_PLAYBACK_RATE;
-	const int stereo_flag    = (attr && attr->stereo > 0) ? 1 : (CODEC_OPUS_DEFAULT_STEREO > 0 ? 1 : 0);
-	const int channels       = stereo_flag + 1;
+	/* Asterisk slin frames are always single-channel (mono). Creating a 2-channel
+	 * encoder when remote SDP offers stereo=1 reads past opvt->buf and halves pitch/speed. */
+	const int channels       = 1;
 	const opus_int32 vbr     = (attr && attr->cbr > 0) ? 0 : (CODEC_OPUS_DEFAULT_CBR > 0 ? 0 : 1);
 	const opus_int32 fec     = (attr && attr->fec > 0) ? 1 : (CODEC_OPUS_DEFAULT_FEC > 0 ? 1 : 0);
 	const opus_int32 dtx     = (attr && attr->dtx > 0) ? 1 : (CODEC_OPUS_DEFAULT_DTX > 0 ? 1 : 0);
@@ -208,9 +209,16 @@ static int lintoopus_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 {
 	struct opus_coder_pvt *opvt = pvt->pvt;
 
-	/* XXX We should look at how old the rest of our stream is, and if it
-	   is too old, then we should overwrite it entirely, otherwise we can
-	   get artifacts of earlier talk that do not belong */
+	if (!f->data.ptr || f->datalen <= 0 || f->samples <= 0) {
+		return 0;
+	}
+	if (pvt->samples < 0 || pvt->samples + f->samples > BUFFER_SAMPLES ||
+		f->datalen > (int) ((BUFFER_SAMPLES - pvt->samples) * sizeof(int16_t))) {
+		ast_log(LOG_WARNING, "Opus encoder input buffer full (%d + %d > %d), dropping frame\n",
+			pvt->samples, f->samples, BUFFER_SAMPLES);
+		return 0;
+	}
+
 	memcpy(opvt->buf + pvt->samples, f->data.ptr, f->datalen);
 	pvt->samples += f->samples;
 
@@ -275,10 +283,13 @@ static int opustolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 		return 0; /* we cannot start without data */
 	} else if (!opvt->inited) { /* 0 < f->datalen */
 		status = opus_decoder_construct(pvt, f);
-		opvt->inited = 1;
 		if (status) {
 			return status;
 		}
+		opvt->inited = 1;
+	}
+	if (!opvt->opus) {
+		return -1;
 	}
 
 	/*
@@ -327,8 +338,9 @@ static int opustolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 	 */
 
 	/* Helper: safe last-packet duration for PLC/FEC, never 0 or > remaining buffer */
+	const int max_out_samples = pvt->t->buffer_samples;
 	#define SAFE_LAST_DURATION(opvt_p, pvt_p, out_var) do { \
-		int _rem = (BUFFER_SAMPLES * 2) - (pvt_p)->samples; \
+		int _rem = max_out_samples - (pvt_p)->samples; \
 		int _def = (opvt_p)->sampling_rate / 50; \
 		(out_var) = 0; \
 		if (opus_decoder_ctl((opvt_p)->opus, OPUS_GET_LAST_PACKET_DURATION(&(out_var))) != OPUS_OK || (out_var) <= 0) { \
@@ -391,7 +403,7 @@ static int opustolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 
 	/* Case 5 and 6 */
 	if (!opvt->previous_lost) { /* 0 < f->datalen */
-		int remaining = (BUFFER_SAMPLES * 2) - pvt->samples;
+		int remaining = max_out_samples - pvt->samples;
 		decode_fec = 0;
 		frame_size = BUFFER_SAMPLES / opvt->multiplier; /* parse everything */
 		if (frame_size > remaining) {
@@ -437,7 +449,7 @@ static int opustolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 				pvt->datalen += status * opvt->channels * sizeof(int16_t);
 			}
 		}
-		remaining = (BUFFER_SAMPLES * 2) - pvt->samples;
+		remaining = max_out_samples - pvt->samples;
 		frame_size = BUFFER_SAMPLES / opvt->multiplier;
 		if (frame_size > remaining) {
 			frame_size = remaining;
@@ -474,7 +486,7 @@ static int opustolin_framein(struct ast_trans_pvt *pvt, struct ast_frame *f)
 				pvt->datalen += status * opvt->channels * sizeof(int16_t);
 			}
 		}
-		remaining = (BUFFER_SAMPLES * 2) - pvt->samples;
+		remaining = max_out_samples - pvt->samples;
 		frame_size = BUFFER_SAMPLES / opvt->multiplier;
 		if (frame_size > remaining) {
 			frame_size = remaining;
